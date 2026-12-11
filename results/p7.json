@@ -1,0 +1,53 @@
+{
+  "target_re": [
+    36,
+    6
+  ],
+  "n_slots": 256,
+  "stats": {
+    "CNN": {
+      "0": {
+        "rms_freq_spread_sc": 2.6912914707473923,
+        "rms_time_spread_sym": 2.9568163919918686,
+        "mass_beyond_3sc": 0.21310807764530182,
+        "mass_at_target_re": 0.11847013235092163
+      },
+      "10": {
+        "rms_freq_spread_sc": 2.777848955422776,
+        "rms_time_spread_sym": 3.0717250077416454,
+        "mass_beyond_3sc": 0.2196633219718933,
+        "mass_at_target_re": 0.08945485949516296
+      },
+      "25": {
+        "rms_freq_spread_sc": 2.6858842460127392,
+        "rms_time_spread_sym": 3.189257493201931,
+        "mass_beyond_3sc": 0.19950421154499054,
+        "mass_at_target_re": 0.08851602673530579
+      }
+    },
+    "NeuralRX": {
+      "0": {
+        "rms_freq_spread_sc": 5.314689309885972,
+        "rms_time_spread_sym": 3.4674589476886095,
+        "mass_beyond_3sc": 0.4003280997276306,
+        "mass_at_target_re": 0.12806305289268494
+      },
+      "10": {
+        "rms_freq_spread_sc": 4.636267612221801,
+        "rms_time_spread_sym": 3.4139726544420417,
+        "mass_beyond_3sc": 0.30696672201156616,
+        "mass_at_target_re": 0.18179507553577423
+      },
+      "25": {
+        "rms_freq_spread_sc": 4.349881166857531,
+        "rms_time_spread_sym": 3.3527947238555824,
+        "mass_beyond_3sc": 0.26828837394714355,
+        "mass_at_target_re": 0.20090557634830475
+      }
+    }
+  },
+  "verdict": {
+    "CNN": "refuted",
+    "NeuralRX": "confirmed"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "model": "cnn",
+  "pilots": "dense",
+  "profile": "long",
+  "device": "cuda",
+  "params": 150978,
+  "epochs": 5,
+  "train_time_s": 4.663243293762207,
+  "best_val_nmse": 0.19690225219726562,
+  "history": [
+    {
+      "epoch": 1,
+      "train_nmse": 0.24533981561660767,
+      "val_nmse": 0.23967980301380157
+    },
+    {
+      "epoch": 2,
+      "train_nmse": 0.21465538132190704,
+      "val_nmse": 0.21866217267513274
+    },
+    {
+      "epoch": 3,
+      "train_nmse": 0.20591858553886414,
+      "val_nmse": 0.20291501390933991
+    },
+    {
+      "epoch": 4,
+      "train_nmse": 0.19922609531879426,
+      "val_nmse": 0.19748522686958314
+    },
+    {
+      "epoch": 5,
+      "train_nmse": 0.1959732321500778,
+      "val_nmse": 0.19690225219726562
+    }
+  ]
+}

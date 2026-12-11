@@ -5,3 +5,4 @@ __pycache__/
 checkpoints/
 *.pt
 *.onnx
+results/train_cnn_demo.json

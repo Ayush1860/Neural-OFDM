@@ -4,10 +4,11 @@ Deep-learning channel estimation for OFDM, benchmarked against LS and LMMSE, wit
 and channel-mismatch studies. Motivation: the 3GPP Rel-18/19 AI/ML-for-air-interface work
 (5G-Advanced/6G) asks whether learned receiver blocks beat model-based ones, and when they fail.
 
-**Status:** Phases 1–5 complete (OFDM link, classical baselines, CNN estimator, pilot reduction,
-mismatch robustness, neural receiver with direct LLR output). Phases 6–10 (Transformer,
-saliency, INT8/ONNX, few-shot adaptation, demo notebook) are planned. Every number below comes from
-`results/*.json`, produced by the commands in [How to run](#how-to-run).
+**Status:** all ten phases are complete: OFDM link and classical baselines, CNN estimator, pilot reduction,
+mismatch robustness, neural receiver with direct LLR output, Transformer estimator, saliency,
+ONNX/INT8 deployment benchmark, few-shot adaptation, and a [demo notebook](notebooks/demo.ipynb).
+Every number below comes from `results/*.json`, produced by the commands in [How to run](#how-to-run).
+Negative results are reported as they came out.
 
 ## System model
 
@@ -152,20 +153,137 @@ batch is freshly simulated (20k slots per epoch, 30 epochs, 13 min on a GTX 1650
 
 ![p5 mismatch](plots/p5_mismatch.png)
 
+### Phase 6: Transformer estimator ([comparison](plots/p6_cnn_vs_transformer.png), [attention](plots/p6_attention.png))
+
+REs are grouped into 6×2 patches (84 tokens). Each patch holds the per-RE features [LS re, LS im, pilot flag, SNR]
+and gets a learned 2D position embedding (subcarrier patch + symbol patch). The model has 4 pre-norm encoder
+layers (d_model 64, 4 heads, FF 128) and a per-RE correction head added to LS. Loss, optimiser, data and
+30 epochs are the same as for the CNN (7 min on a GTX 1650).
+
+| | CNN | **Transformer** | LMMSE (genie) |
+|---|---|---|---|
+| Parameters | 151 k | 140 k | — |
+| FLOPs per slot | 303 M | **30 M** | 0.19 M (cached W) |
+| CPU latency, PyTorch, batch 1 | 2.93 ms | 2.37 ms | 0.14 ms |
+| MSE at 0 / 10 / 20 / 30 dB | −6.0 / −13.8 / −21.5 / −24.7 dB | **−7.2 / −16.0 / −25.3 / −31.9 dB** | −7.3 / −16.2 / −26.0 / −36.0 dB |
+| BER at 10 / 20 / 30 dB | 6.11e-2 / 8.30e-3 / 2.16e-3 | 5.41e-2 / 6.22e-3 / 7.50e-4 | 5.38e-2 / 6.03e-3 / 6.00e-4 |
+
+**Findings:**
+- The Transformer beats the CNN at every SNR (by 1.2 dB at 0 dB, 2.2 dB at 10 dB, 3.8 dB at 20 dB and 7.2 dB at 30 dB),
+  with 10× fewer FLOPs and slightly fewer parameters. It is within 0.2 dB of genie LMMSE at 0–10 dB and 0.7 dB at
+  20 dB, without knowing the channel statistics. Genie LMMSE still wins at every SNR, by 4.2 dB at 30 dB.
+- **Attention:** the first layer is local in frequency (±1 patch) and focuses on the patch holding the pilot
+  symbol: 38 % of the query token's attention lands on pilot tokens, against a 29 % uniform share. Layers 2–4 are
+  flat along time but spread across the whole band in frequency. That matches block fading (the channel is constant
+  over the slot, so only frequency needs combining) and amounts to global frequency smoothing, which is what LMMSE does.
+  Averaged over all query tokens, attention to pilot tokens is only slightly above uniform
+  (33 % in layer 1, about 29 % after). The model does **not** simply attend to pilots: every token already
+  carries the interpolated LS estimate.
+- A plausible reason for the gap over the CNN is the receptive field. The CNN sees 13 subcarriers, while attention
+  covers all 72 from the first layer.
+
+<p><img src="plots/p6_cnn_vs_transformer.png" width="100%"></p>
+
+![p6 attention](plots/p6_attention.png)
+
+### Phase 7: explainability, gradient saliency ([plot](plots/p7_saliency.png))
+
+|∂ output(RE 36, symbol 6) / ∂ input| was averaged over 256 slots per SNR. For the CNN the input is the
+LS grid; for the neural receiver it is the received grid Y. "Freq spread" is the saliency-weighted RMS distance in
+subcarriers from the output RE.
+
+| Model | Freq spread at 0 / 10 / 25 dB | Saliency beyond ±3 subcarriers at 0 / 10 / 25 dB |
+|---|---|---|
+| CNN | 2.7 / 2.8 / 2.7 SC | 21 % / 22 % / 20 % |
+| Neural RX | 5.3 / 4.6 / 4.3 SC | 40 % / 31 % / 27 % |
+
+**Finding:** the hypothesis that the model uses a wider context at low SNR, as LMMSE does, is **confirmed for the
+neural receiver** and **refuted for the CNN**. The neural receiver's frequency context shrinks monotonically with
+SNR (by 22 % from 0 to 25 dB), and its share of saliency far from the target falls from 40 % to 27 %. Its saliency
+concentrates on the nearest pilot REs, visible as bright spots on symbols 2 and 11. The CNN applies essentially the same
+filter at every SNR (spread 2.7–2.8 subcarriers, within its ±6-subcarrier receptive field). It appears to make little use
+of the SNR input, which fits its high-SNR saturation in Phase 2: an SNR-adaptive filter should narrow as noise drops.
+
+![p7](plots/p7_saliency.png)
+
+### Phase 8: deployment-aware benchmark ([plot](plots/p8_accuracy_vs_latency.png))
+
+Models were exported to ONNX (opset 17) and quantised to INT8 with ONNX Runtime static QDQ quantisation
+(per-channel weights, 128 calibration slots). For the Transformer, dynamic weight-only INT8 was also run,
+the standard recipe for attention models. Latency is batch 1 on CPU (Intel Core, ONNX Runtime 1.29,
+**1 intra-op thread**), reported as the median of 5 alternating rounds of 200 runs. Accuracy is at 10 dB on 1,000 slots.
+
+| Method | Params | FLOPs / slot | FP32 latency | INT8 latency | MSE at 10 dB (FP32 → INT8) | BER at 10 dB (FP32 → INT8) |
+|---|---|---|---|---|---|---|
+| LS | — | 0.03 M | 0.02 ms | — | −9.57 dB | 8.93e-2 |
+| LMMSE, cached W | — | 0.19 M | 0.14 ms | — | −16.14 dB | 5.62e-2 |
+| LMMSE, W recomputed per slot | — | 4.9 M | 1.14 ms | — | −16.14 dB | 5.62e-2 |
+| CNN | 151 k | 303 M | 2.89 ms | **1.84 ms (1.57×)** | −13.76 → −13.73 dB | 6.34e-2 → 6.35e-2 |
+| Transformer, static INT8 | 140 k | 30 M | 1.30 ms | 2.81 ms (0.46×) | −15.95 → **−10.01 dB** | 5.65e-2 → 7.60e-2 |
+| Transformer, dynamic INT8 | 140 k | 30 M | 1.30 ms | 1.26 ms (1.03×) | −15.95 → −15.83 dB | 5.65e-2 → 5.67e-2 |
+| Neural RX (incl. equalisation and demapping) | 301 k | 604 M | 5.87 ms | **4.20 ms (1.40×)** | — | 5.81e-2 → 5.84e-2 |
+
+ZF + max-log detection adds 0.12 ms per slot to every classical and CNN chain. LMMSE FLOPs count complex
+arithmetic as 8 real FLOPs per complex MAC; the per-slot variant includes the 24×24 solve for all 1,008 REs.
+
+**Findings:**
+- **INT8 is essentially free in accuracy for the convolutional models:** CNN +0.03 dB MSE, neural receiver BER
+  ×1.005. It gives 1.57× and 1.40× speed-ups; the round-to-round latency ranges of FP32 and INT8 do not overlap.
+- **Static INT8 breaks the Transformer:** 5.9 dB MSE loss and 2.2× slower, because quantise/dequantise
+  around LayerNorm, softmax and the attention matmuls adds overhead and error. Dynamic weight-only INT8 keeps accuracy
+  (−0.12 dB) but gives no measurable speed-up at this size.
+- **Complexity:** LMMSE with cached weights needs 1,600× fewer FLOPs than the CNN and 155× fewer than the
+  Transformer, for better MSE (when its statistics are right). Even recomputing W every slot costs 4.9 MFLOPs, 6× less
+  than the Transformer.
+- **Latency budget:** a 15 kHz-SCS slot lasts 1 ms. On one laptop CPU core, only LS and LMMSE fit. The Transformer
+  (1.3 ms) comes closest; the CNN (1.8 ms INT8) and neural receiver (4.2 ms INT8) need an accelerator or batching
+  across slots. Measured latencies varied by up to about 2× between runs before pinning to one thread.
+
+![p8](plots/p8_accuracy_vs_latency.png)
+
+### Phase 9: few-shot adaptation ([plot](plots/p9_fewshot.png))
+
+The CNN pre-trained on the training PDP was fine-tuned on N slots from each mismatched PDP: one fixed set
+reused for 5 epochs, Adam 1e-3 with cosine decay, batch 128, last epoch kept (no checkpoint selection on target data).
+MSE was averaged over 0–30 dB (1,000 slots per SNR).
+
+| Target | N = 0 | N = 100 | N = 500 | N = 2000 | LMMSE-mismatch | LMMSE-genie |
+|---|---|---|---|---|---|---|
+| Long PDP (RMS 6 + ISI) | −6.86 dB | −7.39 dB | −7.87 dB | −8.18 dB | −4.42 dB | −13.11 dB |
+| Short PDP (RMS 1) | −17.50 dB | **−14.75 dB** | −17.96 dB | −19.07 dB | −21.42 dB | −24.31 dB |
+
+Share of the gap between the pretrained CNN and genie LMMSE closed by fine-tuning: long 8 % / 16 % / 21 %, short
+−40 % / 7 % / 23 % (N = 100 / 500 / 2000).
+
+**Findings:**
+- Recovery is real but modest: 2,000 slots (80 gradient steps) recover 1.3 dB (long) and 1.6 dB (short), about 21–23 %
+  of the gap to genie LMMSE. On the short channel the CNN still trails LMMSE with mismatched statistics by 2.4 dB.
+- **100 slots made the short-channel model worse** (−2.7 dB): 5 Adam steps at lr 1e-3 on a single batch of
+  100 overshoot, and BatchNorm statistics re-estimated on that batch probably add to it. A smaller learning rate or
+  frozen BatchNorm would likely fix this, but was not tried.
+- On the long channel the curve is still rising at N = 2000, so more data or steps would help. The CNN's 13-subcarrier
+  receptive field may cap how far it can adapt to a channel twice as frequency-selective.
+
+![p9](plots/p9_fewshot.png)
+
 ## Key findings
-1. LMMSE with genie statistics is the best estimator throughout. The CNN closes 52–75 % of the
-   LS→LMMSE gap (in dB) on the matched channel, with no knowledge of the channel statistics.
-2. Under a harder, unseen channel (twice the delay spread plus ISI), the CNN beats LMMSE with
-   mismatched statistics: 3 dB lower MSE and about half the BER.
-3. Under an easier, unseen channel, the CNN does not adapt and mismatched LMMSE wins. Its robustness is one-sided.
-4. The neural receiver (direct LLRs) beats the CNN chain and produces about 8× better-calibrated LLRs
-   than LMMSE + max-log, but does not beat genie LMMSE on BER.
-5. Pilot reduction with this CNN failed. A small receptive field is the likely cause, and the overhead saving
-   (1.2 % of REs) is small in this numerology anyway.
+1. **Genie LMMSE remains the best estimator throughout.** On the matched channel, the Transformer closes nearly
+   all of the LS→LMMSE gap at 0–20 dB (within 0.2–0.7 dB) with 10× fewer FLOPs than the CNN; the CNN closes 52–75 %.
+2. **Robustness is one-sided.** Under a harder, unseen channel (twice the delay spread plus ISI), the CNN and neural
+   receiver halve BER versus LMMSE with mismatched statistics. Under an easier one, mismatched LMMSE wins.
+3. **The neural receiver produces about 8× better-calibrated LLRs** than LMMSE + ZF + max-log (ECE 0.0009 vs 0.0070), and
+   its saliency widens at low SNR, as LMMSE's would. It still does not beat genie LMMSE on BER.
+4. **Receptive field matters.** The CNN (13 subcarriers) fails at sparse pilots, saturates at high SNR, uses the same
+   context at every SNR, and adapts slowly. The global-attention Transformer saturates far less (−31.9 vs −24.7 dB
+   at 30 dB), though it is still 4.2 dB behind genie LMMSE there.
+5. **Deployment:** INT8 is close to lossless for the CNNs (1.4–1.6× faster). Static INT8 breaks the Transformer.
+   On one CPU core, only LS and LMMSE fit a 1 ms slot.
+6. Pilot reduction with this CNN failed. The overhead saving (1.2 % of REs) is small in this numerology anyway.
 
 ## Limitations
-Block fading (no Doppler), SISO, uncoded BER with a crude BLER proxy (no LDPC), integer-sample
-tap delays, a single training PDP, and no hyperparameter search.
+Block fading (no Doppler), SISO, uncoded BER with a crude BLER proxy (no LDPC), integer-sample tap delays,
+a single training PDP, no hyperparameter search, one training seed per model (no error bars), and latency
+measured on a single laptop CPU.
 
 ## How to run
 ```bash
@@ -175,22 +293,31 @@ python evaluate.py --phase 1                          # classical baselines
 python train.py --model cnn --pilots dense --epochs 30
 python train.py --model cnn --pilots sparse --epochs 30
 python train.py --model neuralrx --pilots dense --epochs 30
-python evaluate.py --phase 2 && python evaluate.py --phase 3 && python evaluate.py --phase 4 && python evaluate.py --phase 5
+python train.py --model transformer --pilots dense --epochs 30
+python evaluate.py --phase 2 && python evaluate.py --phase 3 && python evaluate.py --phase 4
+python evaluate.py --phase 5 && python evaluate.py --phase 6
+python -m analysis.saliency                           # phase 7
+python -m analysis.quantize                           # phase 8 (ONNX + INT8 + latency)
+python evaluate.py --phase 9 --n-slots 1000           # few-shot fine-tuning + evaluation
 ```
 All parameters are in `config.py`. Seeds are fixed (`CFG.seed`, `TrainConfig.seed`, and per-epoch data seeds),
 the device is detected automatically (CUDA or CPU), results go to `results/*.json` and plots to `plots/*.png`.
+Each full training run takes 7–13 min on a GTX 1650. The [demo notebook](notebooks/demo.ipynb) runs a small
+configuration end to end in about 1.5 min on a laptop CPU.
 
 ## Repository layout
 ```
 config.py            system, channel and training parameters
 ofdm/                modulation, resource grid, channel, transceiver, classical estimators
-models/              CNN estimator, neural receiver
+models/              CNN estimator, Transformer estimator, neural receiver
 data.py, train.py    dataset simulation and training
 evaluate.py          MSE/BER sweeps for each phase
+analysis/            saliency (phase 7), ONNX/INT8 benchmark (phase 8), FLOPs/latency helpers
+notebooks/demo.ipynb end-to-end walkthrough
 tests/test_ofdm.py   sanity tests (CP/ISI, Gray mapping, BER = 0, LMMSE < LS)
 ```
 
 ## Future work
-Neural receiver with sparse pilots, Transformer estimator, saliency
-analysis, INT8/ONNX latency, few-shot adaptation, Sionna CDL/TDL with LDPC BLER, MIMO, Doppler,
-and CsiNet-style CSI feedback.
+Transformer with sparse pilots (its global receptive field targets the CNN's Phase 3 failure), SNR-adaptive
+fine-tuning (smaller learning rate, frozen BatchNorm), Sionna CDL/TDL channels with LDPC BLER, MIMO, Doppler, and
+CsiNet-style CSI feedback.

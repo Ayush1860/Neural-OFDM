@@ -17,10 +17,11 @@ from config import CFG, PROFILES
 from data import bits_grid, make_estimation_set, rx_inputs
 from models.cnn_estimator import CNNEstimator
 from models.neural_rx import NeuralRX
+from models.transformer_est import TransformerEstimator
 from ofdm.transceiver import OFDMLink
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-MODELS = {"cnn": CNNEstimator, "neuralrx": NeuralRX}
+MODELS = {"cnn": CNNEstimator, "neuralrx": NeuralRX, "transformer": TransformerEstimator}
 
 
 def seed_all(seed: int):
@@ -42,9 +43,9 @@ def ckpt_path(model: str, pilots: str) -> str:
     return f"checkpoints/{model}_{pilots}.pt"
 
 
-def load_model(model: str, pilots: str):
+def load_model(model: str, pilots: str, path: str = None):
     net = MODELS[model]()   # QPSK default (bits_per_sym=2 for the neural receiver)
-    net.load_state_dict(torch.load(ckpt_path(model, pilots), map_location="cpu"))
+    net.load_state_dict(torch.load(path or ckpt_path(model, pilots), map_location="cpu"))
     return net.to(DEVICE).eval()
 
 
@@ -60,7 +61,9 @@ def evaluate_loss(net, loader):
 
 
 def train(model: str, pilots: str, epochs: int, profile: str = "train", n_train: int = None,
-          init: str = None, lr: float = None, tag: str = None):
+          init: str = None, lr: float = None, tag: str = None, fixed_data: bool = False):
+    """fixed_data=True (few-shot): one fixed set of n_train slots is reused every epoch and the
+    last epoch is kept (no checkpoint selection on the target-domain validation set)."""
     tc = CFG.train
     seed_all(tc.seed)
     n_train = n_train or tc.n_train
@@ -78,8 +81,9 @@ def train(model: str, pilots: str, epochs: int, profile: str = "train", n_train:
     hist, best, t0 = [], float("inf"), time.time()
     os.makedirs("checkpoints", exist_ok=True)
     out = ckpt_path(model, pilots) if tag is None else f"checkpoints/{tag}.pt"
+    fixed = make_estimation_set(link, n_train, CFG.sys.snr_train_db, seed=tc.seed * 1000 + 777) if fixed_data else None
     for ep in range(epochs):
-        ds = make_estimation_set(link, n_train, CFG.sys.snr_train_db, seed=tc.seed * 1000 + ep)
+        ds = fixed if fixed is not None else make_estimation_set(link, n_train, CFG.sys.snr_train_db, seed=tc.seed * 1000 + ep)
         loader = DataLoader(ds, batch_size=tc.batch_size, shuffle=True,
                             generator=torch.Generator().manual_seed(ep))
         net.train()
@@ -94,8 +98,8 @@ def train(model: str, pilots: str, epochs: int, profile: str = "train", n_train:
             tr += loss.item() * len(x)
         v = evaluate_loss(net, val)
         hist.append({"epoch": ep + 1, "train_nmse": tr / n_train, "val_nmse": v})
-        if v < best:
-            best = v
+        if fixed_data or v < best:
+            best = min(best, v)
             torch.save(net.state_dict(), out)
         print(f"ep {ep+1:2d}/{epochs} train NMSE {10*np.log10(tr/n_train):6.2f} dB | "
               f"val {10*np.log10(v):6.2f} dB | {time.time()-t0:5.0f}s")

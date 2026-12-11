@@ -3,8 +3,11 @@ import argparse
 import json
 import os
 
+import sys
+
 import matplotlib
-matplotlib.use("Agg")
+if "ipykernel" not in sys.modules:      # headless for scripts, inline plots in notebooks
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -108,8 +111,9 @@ def plot_curves(res, keys, path, kind, title, ax=None):
     ax.legend(frameon=False)
     if own:
         fig.tight_layout()
-        fig.savefig(path, dpi=150)
-        plt.close(fig)
+        if path:
+            fig.savefig(path, dpi=150)
+            plt.close(fig)
 
 
 # ---- phases ---------------------------------------------------------------------------------
@@ -425,9 +429,139 @@ def phase5(n_slots: int):
     return out
 
 
+def phase6(n_slots: int):
+    """CNN vs Transformer: MSE, parameters, FLOPs, CPU latency; attention to pilot tokens."""
+    from analysis.profile import count_flops, n_params, torch_latency_ms
+    from train import load_model
+    c = CFG.sys
+    link = OFDMLink(c, c.dense_spacing)
+    nets = {"CNN": load_model("cnn", "dense"), "Transformer": load_model("transformer", "dense")}
+    ests = {"LS": LS(link), "LMMSE": LMMSE(link), **{k: NNEstimator(v, link) for k, v in nets.items()}}
+    res = sweep(link, ests, list(c.snr_test_db), n_slots, CFG.seed + 6)
+    x1 = torch.randn(1, 3, c.n_sc, c.n_sym)
+    i10 = res["snr_db"].index(10)
+    table = {}
+    for k, net in nets.items():
+        cpu = net.cpu()
+        table[k] = {"params": n_params(cpu), "flops": count_flops(cpu, x1),
+                    "cpu_latency_ms_batch1": torch_latency_ms(cpu, x1),
+                    "mse_db_10dB": float(10 * np.log10(res["mse"][k][i10])),
+                    "mse_db_20dB": float(10 * np.log10(res["mse"][k][res["snr_db"].index(20)])),
+                    "mse_db_30dB": float(10 * np.log10(res["mse"][k][-1]))}
+        print(k, table[k])
+    res["table"] = table
+
+    # Attention: share of attention on tokens whose patch holds a pilot, per layer (200 slots, 10 dB).
+    tf = nets["Transformer"].cpu()
+    for l in tf.layers:
+        l.keep_attn = True
+    s = link.generate(200, 10.0, np.random.default_rng(66))
+    with torch.no_grad():
+        tf(torch.from_numpy(estimator_inputs(s["y"], s["snr_db"], LSEstimator(link.rg))))
+    pil = tf.patchify(tf.pilot).reshape(tf.nf * tf.nt, -1).amax(1).numpy() > 0      # (tokens,)
+    q = 6 * tf.nt + 3                       # query token: subcarriers 36-41, symbols 6-7 (no pilot)
+    att = [l.last_attn.mean((0, 1)).numpy() for l in tf.layers]                      # (tokens, tokens)
+    res["attention"] = {"pilot_tokens": int(pil.sum()), "uniform_share": float(pil.mean()),
+                        "pilot_share_all_queries_per_layer": [float(a[:, pil].sum(1).mean()) for a in att],
+                        "pilot_share_query_token_per_layer": [float(a[q, pil].sum()) for a in att],
+                        "query_token": [6, 3]}
+    for l in tf.layers:
+        l.keep_attn = False
+    print(res["attention"])
+    with open("results/p6.json", "w") as f:
+        json.dump(res, f, indent=2)
+
+    fig, ax = plt.subplots(1, 2, figsize=(12, 4.5), gridspec_kw={"width_ratios": [1, 1.1]})
+    plot_curves(res, ["LMMSE", "CNN", "Transformer", "LS"], None, "mse", "Channel estimation MSE (dense pilots)", ax[0])
+    ax[1].axis("off")
+    rows = [["Parameters", *[f"{table[k]['params']/1e3:.0f} k" for k in nets]],
+            ["FLOPs / slot", *[f"{table[k]['flops']/1e6:.1f} M" for k in nets]],
+            ["CPU latency (batch 1, PyTorch)", *[f"{table[k]['cpu_latency_ms_batch1']:.2f} ms" for k in nets]],
+            ["MSE at 10 dB", *[f"{table[k]['mse_db_10dB']:.2f} dB" for k in nets]],
+            ["MSE at 20 dB", *[f"{table[k]['mse_db_20dB']:.2f} dB" for k in nets]],
+            ["MSE at 30 dB", *[f"{table[k]['mse_db_30dB']:.2f} dB" for k in nets]]]
+    tb = ax[1].table(cellText=rows, colLabels=["", *nets], loc="center", cellLoc="center")
+    tb.scale(1, 1.8)
+    tb.auto_set_font_size(False)
+    tb.set_fontsize(10)
+    fig.tight_layout()
+    fig.savefig("plots/p6_cnn_vs_transformer.png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(1, len(att), figsize=(3.3 * len(att), 4.6))
+    for i, a in enumerate(att):
+        m = a[q].reshape(tf.nf, tf.nt)
+        ax[i].imshow(m, origin="lower", aspect="auto", cmap="viridis",
+                     extent=(-0.5, c.n_sym - 0.5, -0.5, c.n_sc - 0.5))
+        for tok in np.nonzero(pil)[0]:
+            fi, ti = divmod(tok, tf.nt)
+            ax[i].add_patch(plt.Rectangle((ti * tf.pt - 0.5, fi * tf.pf - 0.5), tf.pt, tf.pf, fill=False, ec="white", lw=0.6))
+        ax[i].add_patch(plt.Rectangle((3 * tf.pt - 0.5, 6 * tf.pf - 0.5), tf.pt, tf.pf, fill=False, ec="red", lw=1.5))
+        ax[i].set(title=f"Layer {i+1}: {100*res['attention']['pilot_share_query_token_per_layer'][i]:.0f}% on pilot tokens",
+                  xlabel="OFDM symbol", ylabel="Subcarrier" if i == 0 else None)
+    fig.suptitle("Attention from one data token (red) to all tokens; white = tokens holding pilots "
+                 f"(uniform share {100*pil.mean():.0f}%). 10 dB, 200 slots, head-averaged", fontsize=10)
+    fig.tight_layout()
+    fig.savefig("plots/p6_attention.png", dpi=150)
+    plt.close(fig)
+    return res
+
+
+FEWSHOT_N = (100, 500, 2000)
+
+
+def phase9(n_slots: int, epochs: int = 5):
+    """Few-shot adaptation: fine-tune the CNN (pre-trained on the training PDP) on N slots of a
+    mismatched PDP for 5 epochs. One fixed set of N slots, last epoch kept, Adam 1e-3 + cosine."""
+    from config import PROFILES
+    from train import ckpt_path, load_model, train
+    c = CFG.sys
+    train_link = OFDMLink(c, c.dense_spacing, PROFILES["train"])
+    out = {"n_samples": [0, *FEWSHOT_N], "epochs": epochs, "targets": {}}
+    for tgt in ("long", "short"):
+        paths = {n: train("cnn", "dense", epochs, profile=tgt, n_train=n, init=ckpt_path("cnn", "dense"),
+                          tag=f"cnn_fewshot_{tgt}_{n}", fixed_data=True) for n in FEWSHOT_N}
+        link = OFDMLink(c, c.dense_spacing, PROFILES[tgt])
+        ests = {"LS": LS(link), "LMMSE-mismatch": LMMSE(link, train_link), "LMMSE-genie": LMMSE(link),
+                "CNN-0": NNEstimator(load_model("cnn", "dense"), link),
+                **{f"CNN-{n}": NNEstimator(load_model("cnn", "dense", p_), link) for n, p_ in paths.items()}}
+        print(f"--- target: {tgt}")
+        r = sweep(link, ests, list(c.snr_test_db), n_slots, CFG.seed + 9)
+        db = {k: 10 * np.log10(np.array(v)) for k, v in r["mse"].items()}
+        r["summary"] = {k: {"mean_db": float(v.mean()), "db_10dB": float(v[r["snr_db"].index(10)]),
+                            "db_20dB": float(v[r["snr_db"].index(20)])} for k, v in db.items()}
+        g0 = r["summary"]["CNN-0"]["mean_db"] - r["summary"]["LMMSE-genie"]["mean_db"]
+        r["gap_to_genie_closed_pct"] = {n: 100 * (r["summary"]["CNN-0"]["mean_db"] - r["summary"][f"CNN-{n}"]["mean_db"]) / g0
+                                        for n in FEWSHOT_N}
+        out["targets"][tgt] = r
+        print(tgt, json.dumps(r["summary"]), r["gap_to_genie_closed_pct"])
+    with open("results/p9.json", "w") as f:
+        json.dump(out, f, indent=2)
+
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4.4))
+    xs = np.array(out["n_samples"])
+    xpos = np.arange(len(xs))
+    for j, tgt in enumerate(("long", "short")):
+        sm = out["targets"][tgt]["summary"]
+        for key, col, lab in (("mean_db", "#2ca02c", "mean over 0–30 dB"), ("db_10dB", "#17becf", "at 10 dB"),
+                              ("db_20dB", "#8c564b", "at 20 dB")):
+            ax[j].plot(xpos, [sm[f"CNN-{n}"][key] for n in xs], "-o", color=col, label=f"CNN fine-tuned, {lab}")
+        for k, ls_ in (("LMMSE-genie", "-"), ("LMMSE-mismatch", "--")):
+            ax[j].axhline(sm[k]["mean_db"], color="#1f77b4", ls=ls_, lw=1, label=f"{k}, mean")
+        ax[j].set_xticks(xpos, [str(n) for n in xs])
+        ax[j].set(xlabel="Fine-tuning slots from the new channel (5 epochs)", ylabel="MSE (dB)",
+                  title={"long": "Target: long PDP (RMS 6 + ISI)", "short": "Target: short PDP (RMS 1)"}[tgt])
+        ax[j].grid(alpha=0.3)
+        ax[j].legend(frameon=False, fontsize=7)
+    fig.tight_layout()
+    fig.savefig("plots/p9_fewshot.png", dpi=150)
+    plt.close(fig)
+    return out
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--phase", type=int, required=True)
     p.add_argument("--n-slots", type=int, default=CFG.train.n_test_per_snr)
     a = p.parse_args()
-    {1: phase1, 2: phase2, 3: phase3, 4: phase4, 5: phase5}[a.phase](a.n_slots)
+    {1: phase1, 2: phase2, 3: phase3, 4: phase4, 5: phase5, 6: phase6, 9: phase9}[a.phase](a.n_slots)
