@@ -9,7 +9,8 @@ class ChannelProfile:
 
     Tap delays are `round(linspace(0, max_delay, n_taps))`; the exponential decay
     constant is solved so the RMS delay spread matches `rms_target` (or the closest
-    reachable value, see ofdm.channel.exp_pdp). max_delay <= CP keeps the link ISI-free.
+    reachable value, see ofdm.channel.exp_pdp). max_delay <= CP keeps the link ISI-free;
+    taps beyond the CP cause inter-symbol interference (ISI), which is simulated.
     """
     name: str
     n_taps: int
@@ -18,7 +19,7 @@ class ChannelProfile:
 
 
 TRAIN_PROFILE = ChannelProfile("train", n_taps=6, max_delay=10, rms_target=3.0)
-LONG_PROFILE = ChannelProfile("long", n_taps=10, max_delay=16, rms_target=6.0)
+LONG_PROFILE = ChannelProfile("long", n_taps=10, max_delay=24, rms_target=6.0)   # ~6% energy beyond CP -> ISI
 SHORT_PROFILE = ChannelProfile("short", n_taps=3, max_delay=4, rms_target=1.0)
 PROFILES = {p.name: p for p in (TRAIN_PROFILE, LONG_PROFILE, SHORT_PROFILE)}
 

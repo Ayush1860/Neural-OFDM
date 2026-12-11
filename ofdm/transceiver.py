@@ -37,7 +37,6 @@ class OFDMLink:
     """Generates received slots for a given pilot pattern and channel profile."""
 
     def __init__(self, cfg: SystemConfig, pilot_spacing: int, profile: ChannelProfile = TRAIN_PROFILE):
-        assert profile.max_delay <= cfg.cp_len, "delay spread exceeds CP"
         self.cfg = cfg
         self.mod = Modulator(cfg.modulation)
         self.rg = ResourceGrid(cfg, pilot_spacing, self.mod)
@@ -64,9 +63,17 @@ class OFDMLink:
             delays, taps = self.delays, sample_taps(rng, self.powers, batch)
 
         tx = ofdm_modulate(x_grid, self.sc_bins, c.n_fft, c.cp_len)
-        rx = multipath(tx, taps, delays) + awgn(rng, tx.shape, noise_var[:, None])
+        # Taps beyond the CP leak the previous symbol into the next one (ISI). A random
+        # data symbol from the "previous slot" is prepended so symbol 0 sees ISI too.
+        n_prev = c.n_fft + c.cp_len if delays.max() > c.cp_len else 0
+        if n_prev:
+            prev = self.mod.modulate(rng.integers(0, 2, (batch, c.n_sc * self.mod.bits_per_sym)))
+            tx = np.concatenate([ofdm_modulate(prev[:, :, None], self.sc_bins, c.n_fft, c.cp_len), tx], 1)
+        rx = multipath(tx, taps, delays)[:, n_prev:]
+        rx = rx + awgn(rng, rx.shape, noise_var[:, None])
         y_grid = ofdm_demodulate(rx, self.sc_bins, c.n_fft, c.cp_len, c.n_sym)
 
+        # Genie channel (full tap set). With ISI, Y != H X exactly: the residual is interference.
         H = freq_response(taps, delays, self.sc_freqs, c.n_fft)          # (B, n_sc)
         H = np.repeat(H[:, :, None], c.n_sym, axis=2)                     # block fading
         return dict(bits=bits.reshape(batch, self.rg.n_data, self.mod.bits_per_sym),

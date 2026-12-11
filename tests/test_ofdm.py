@@ -32,7 +32,7 @@ def test_pilot_patterns():
     assert link_d.rg.n_pilots == 24 and link_s.rg.n_pilots == 12
 
 
-@pytest.mark.parametrize("profile", list(PROFILES))
+@pytest.mark.parametrize("profile", ["train", "short"])
 def test_cp_gives_circular_convolution(profile):
     """Noiseless multipath with delay <= CP: Y = H X exactly (no ISI/ICI)."""
     link = OFDMLink(CFG.sys, 6, PROFILES[profile])
@@ -63,3 +63,12 @@ def test_ls_exact_at_pilots_noiseless():
     H_ls = LSEstimator(link.rg)(s["y"])
     m = link.rg.pilot_mask
     assert np.allclose(H_ls[:, m], s["H"][:, m], atol=1e-10)
+
+
+def test_long_profile_isi():
+    """Long profile: RMS spread 6 samples, taps beyond CP -> noiseless Y != H X, but mostly so."""
+    link = OFDMLink(CFG.sys, 6, PROFILES["long"])
+    assert abs(link.rms - 6.0) < 1e-3 and link.delays.max() > CFG.sys.cp_len
+    s = link.generate(64, 300.0, np.random.default_rng(5))
+    sir = np.mean(np.abs(s["H"] * s["x"]) ** 2) / np.mean(np.abs(s["y"] - s["H"] * s["x"]) ** 2)
+    assert 5 < 10 * np.log10(sir) < 40
