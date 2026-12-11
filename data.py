@@ -37,3 +37,19 @@ def make_estimation_set(link, n: int, snr_range, seed: int, chunk: int = 1000) -
         xs.append(estimator_inputs(s["y"], snr, ls))
         hs.append(c2r(s["H"]))
     return TensorDataset(torch.from_numpy(np.concatenate(xs)), torch.from_numpy(np.concatenate(hs)))
+
+
+def rx_inputs(y, snr_db, rg) -> np.ndarray:
+    """Neural-receiver input: [Y re, Y im, pilot mask, pilot re, pilot im, SNR map] -> (B, 6, F, T)."""
+    B = y.shape[0]
+    static = np.stack([rg.pilot_mask.astype(np.float32), rg.pilot_grid.real, rg.pilot_grid.imag]).astype(np.float32)
+    snr = np.broadcast_to((np.asarray(snr_db, np.float32) / SNR_NORM)[:, None, None, None], (B, 1) + y.shape[1:])
+    return np.concatenate([c2r(y), np.broadcast_to(static, (B,) + static.shape), snr], 1)
+
+
+def bits_grid(bits, rg) -> np.ndarray:
+    """bits (B, n_data, bps) -> (B, bps, F, T) float32, zeros at pilot REs."""
+    B, _, bps = bits.shape
+    g = np.zeros((B, bps) + rg.pilot_mask.shape, np.float32)
+    g[:, :, rg.data_mask] = bits.transpose(0, 2, 1)
+    return g

@@ -278,9 +278,156 @@ def phase4(n_slots: int):
     return out
 
 
+# ---- Phase 5: detectors return LLRs (3GPP sign) of shape (B, n_data, bps) --------------------
+class ChainDetector:
+    """Classical chain: channel estimate -> ZF -> max-log demapper."""
+
+    def __init__(self, est, link):
+        self.est, self.link = est, link
+
+    def __call__(self, s):
+        return detect(s["y"], self.est(s), s["noise_var"], self.link.rg, self.link.mod)
+
+
+class NeuralRXDetector:
+    def __init__(self, net, link, batch: int = 500):
+        from data import rx_inputs
+        self.net, self.link, self.batch, self.rx_inputs = net, link, batch, rx_inputs
+        self.device = next(net.parameters()).device
+
+    @torch.no_grad()
+    def __call__(self, s):
+        x = self.rx_inputs(s["y"], s["snr_db"], self.link.rg)
+        lg = np.concatenate([self.net(torch.from_numpy(x[i:i + self.batch]).to(self.device)).float().cpu().numpy()
+                             for i in range(0, len(x), self.batch)])
+        return -lg[:, :, self.link.rg.data_mask].transpose(0, 2, 1)      # LLR = -logit
+
+
+CAL_EDGES = np.linspace(0, 0.5, 26)   # bins of predicted bit-error probability
+
+
+def ber_sweep(link, detectors: dict, snrs, n_slots: int, seed: int, batch: int = 500):
+    """BER per detector per SNR, plus pooled calibration statistics (predicted vs empirical error)."""
+    rng = np.random.default_rng(seed)
+    res = {"snr_db": list(snrs), "n_slots": n_slots, "ber": {k: [] for k in detectors}}
+    nb_ = len(CAL_EDGES) - 1
+    cal = {k: {"n": np.zeros(nb_), "p_sum": np.zeros(nb_), "err": np.zeros(nb_)} for k in detectors}
+    for snr in snrs:
+        err, nb = {k: 0 for k in detectors}, 0
+        for _ in range(n_slots // batch):
+            s = link.generate(batch, snr, rng)
+            nb += s["bits"].size
+            for k, det in detectors.items():
+                llr = det(s)
+                e = (llr < 0) != s["bits"]
+                err[k] += int(e.sum())
+                p = 1 / (1 + np.exp(np.minimum(np.abs(llr), 50)))       # predicted P(bit error)
+                idx = np.clip(np.digitize(p.ravel(), CAL_EDGES) - 1, 0, nb_ - 1)
+                cal[k]["n"] += np.bincount(idx, minlength=nb_)
+                cal[k]["p_sum"] += np.bincount(idx, weights=p.ravel(), minlength=nb_)
+                cal[k]["err"] += np.bincount(idx, weights=e.ravel().astype(float), minlength=nb_)
+        for k in detectors:
+            res["ber"][k].append(err[k] / nb)
+        print(f"SNR {snr:2d} dB | " + " ".join(f"{k}: {res['ber'][k][-1]:.2e}" for k in detectors), flush=True)
+    res["calibration"] = {}
+    for k, c in cal.items():
+        ok = c["n"] > 0
+        mp, er = c["p_sum"][ok] / c["n"][ok], c["err"][ok] / c["n"][ok]
+        res["calibration"][k] = {"mean_pred": mp.tolist(), "emp_err": er.tolist(), "count": c["n"][ok].tolist(),
+                                 "ece": float(np.sum(c["n"][ok] * np.abs(mp - er)) / c["n"].sum())}
+    return res
+
+
+def snr_at_ber(snrs, ber, target):
+    """SNR (dB) where the BER curve crosses `target` (log-linear interpolation); None if never reached."""
+    lb = np.log10(np.maximum(ber, 1e-12))
+    for i in range(1, len(snrs)):
+        if lb[i - 1] >= np.log10(target) > lb[i]:
+            t = (np.log10(target) - lb[i - 1]) / (lb[i] - lb[i - 1])
+            return float(snrs[i - 1] + t * (snrs[i] - snrs[i - 1]))
+    return None
+
+
+def phase5(n_slots: int):
+    from config import PROFILES
+    from train import load_model
+    c = CFG.sys
+    rx, cnn = load_model("neuralrx", "dense"), load_model("cnn", "dense")
+    train_link = OFDMLink(c, c.dense_spacing, PROFILES["train"])
+    snrs = list(c.snr_test_db)
+    out = {"channels": {}}
+    for ch in ("train", "long", "short"):
+        link = OFDMLink(c, c.dense_spacing, PROFILES[ch])
+        dets = {"Perfect": ChainDetector(Perfect(), link), "LS": ChainDetector(LS(link), link),
+                "LMMSE-genie": ChainDetector(LMMSE(link), link)}
+        if ch != "train":
+            dets["LMMSE-mismatch"] = ChainDetector(LMMSE(link, train_link), link)
+        dets["CNN"] = ChainDetector(NNEstimator(cnn, link), link)
+        dets["NeuralRX"] = NeuralRXDetector(rx, link)
+        print(f"--- channel: {ch}")
+        r = ber_sweep(link, dets, snrs, n_slots, CFG.seed + 5)
+        ref = "LMMSE-genie" if ch == "train" else "LMMSE-mismatch"
+        r["snr_at_ber"] = {k: {str(t): snr_at_ber(snrs, r["ber"][k], t) for t in (1e-1, 1e-2)} for k in dets}
+        r["neuralrx_ber_ratio_vs_" + ref] = {str(s_): r["ber"]["NeuralRX"][snrs.index(s_)] / r["ber"][ref][snrs.index(s_)]
+                                              for s_ in (10, 20, 30)}
+        out["channels"][ch] = r
+    with open("results/p5.json", "w") as f:
+        json.dump(out, f, indent=2)
+
+    style = {"Perfect": ("#222222", "-"), "LS": ("#d62728", "-"), "LMMSE-genie": ("#1f77b4", "-"),
+             "LMMSE-mismatch": ("#1f77b4", "--"), "CNN": ("#2ca02c", "-"), "NeuralRX": ("#ff7f0e", "-")}
+    label = {"LMMSE-genie": "LMMSE"}
+    # BER, matched channel
+    r = out["channels"]["train"]
+    fig, ax = plt.subplots(figsize=(6, 4.5))
+    for k in ("Perfect", "LMMSE-genie", "CNN", "NeuralRX", "LS"):
+        ax.semilogy(snrs, r["ber"][k], style[k][1], color=style[k][0], marker="o", ms=3,
+                    label=label.get(k, k) + (" (ZF + max-log)" if k in ("LS", "LMMSE-genie", "CNN") else ""))
+    ax.set(xlabel="SNR (dB)", ylabel="Uncoded BER", title="Neural receiver vs classical chains (training PDP)")
+    ax.grid(alpha=0.3, which="both")
+    ax.legend(frameon=False, fontsize=8)
+    fig.tight_layout()
+    fig.savefig("plots/p5_neural_rx_ber.png", dpi=150)
+    plt.close(fig)
+    # Calibration: reliability diagram, matched channel, pooled over 0-30 dB
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4.5))
+    ax[0].plot([0, 0.5], [0, 0.5], ":", color="grey", label="Perfectly calibrated")
+    for k in ("LS", "LMMSE-genie", "CNN", "NeuralRX"):
+        cal = r["calibration"][k]
+        ax[0].plot(cal["mean_pred"], cal["emp_err"], style[k][1], color=style[k][0], marker="o", ms=3,
+                   label=f"{label.get(k, k)} (ECE {cal['ece']:.4f})")
+        ax[1].semilogy(cal["mean_pred"], cal["count"], style[k][1], color=style[k][0], marker="o", ms=3, label=label.get(k, k))
+    ax[0].set(xlabel="Predicted bit-error probability  1/(1+e^|LLR|)", ylabel="Empirical bit-error rate",
+              title="LLR reliability diagram (training PDP, 0–30 dB pooled)")
+    ax[1].set(xlabel="Predicted bit-error probability", ylabel="Number of bits", title="Bits per bin")
+    for a in ax:
+        a.grid(alpha=0.3, which="both")
+        a.legend(frameon=False, fontsize=8)
+    fig.tight_layout()
+    fig.savefig("plots/p5_llr_calibration.png", dpi=150)
+    plt.close(fig)
+    # Mismatch BER
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4.5))
+    for j, ch in enumerate(("long", "short")):
+        r = out["channels"][ch]
+        for k in ("Perfect", "LMMSE-genie", "LMMSE-mismatch", "CNN", "NeuralRX", "LS"):
+            ax[j].semilogy(snrs, r["ber"][k], style[k][1], color=style[k][0], marker="o", ms=3, label=k)
+        ax[j].set(xlabel="SNR (dB)", ylabel="Uncoded BER",
+                  title={"long": "Long PDP, RMS 6 + ISI", "short": "Short PDP, RMS 1"}[ch])
+        ax[j].grid(alpha=0.3, which="both")
+        ax[j].legend(frameon=False, fontsize=8)
+    fig.tight_layout()
+    fig.savefig("plots/p5_mismatch.png", dpi=150)
+    plt.close(fig)
+    for ch, r in out["channels"].items():
+        print(ch, json.dumps(r["snr_at_ber"]), {k: round(v["ece"], 4) for k, v in r["calibration"].items()})
+        print("  ratio", {k: v for k, v in r.items() if k.startswith("neuralrx_ber_ratio")})
+    return out
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--phase", type=int, required=True)
     p.add_argument("--n-slots", type=int, default=CFG.train.n_test_per_snr)
     a = p.parse_args()
-    {1: phase1, 2: phase2, 3: phase3, 4: phase4}[a.phase](a.n_slots)
+    {1: phase1, 2: phase2, 3: phase3, 4: phase4, 5: phase5}[a.phase](a.n_slots)
