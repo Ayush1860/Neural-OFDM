@@ -5,5 +5,3 @@ __pycache__/
 checkpoints/
 *.pt
 *.onnx
-.claude/
-CLAUDE.md
