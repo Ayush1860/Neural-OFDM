@@ -176,7 +176,8 @@ def phase3(n_slots: int):
     out = {"snr_db": list(c.snr_test_db), "mse": {}, "ber": {}, "throughput": {}, "overhead": {},
            "bler_block_bits": BLER_BLOCK_BITS}
     for pil, link in links.items():
-        ests = {"LS": LS(link), "LMMSE": LMMSE(link), "CNN": NNEstimator(load_model("cnn", pil), link)}
+        ests = {"LS": LS(link), "LMMSE": LMMSE(link), "CNN": NNEstimator(load_model("cnn", pil), link),
+                "Transformer": NNEstimator(load_model("transformer", pil), link)}
         r = sweep(link, ests, out["snr_db"], n_slots, CFG.seed + 3)
         bps = link.mod.bits_per_sym
         for k in ests:
@@ -206,7 +207,9 @@ def phase3(n_slots: int):
         json.dump(out, f, indent=2)
 
     style = {"LS-dense": ("#d62728", "-"), "LMMSE-dense": ("#1f77b4", "-"), "CNN-dense": ("#2ca02c", "-"),
-             "LS-sparse": ("#d62728", "--"), "LMMSE-sparse": ("#1f77b4", "--"), "CNN-sparse": ("#2ca02c", "--")}
+             "Transformer-dense": ("#9467bd", "-"),
+             "LS-sparse": ("#d62728", "--"), "LMMSE-sparse": ("#1f77b4", "--"), "CNN-sparse": ("#2ca02c", "--"),
+             "Transformer-sparse": ("#9467bd", "--")}
     fig, ax = plt.subplots(1, 2, figsize=(11, 4.2))
     for name, (col, ls_) in style.items():
         ax[0].plot(snrs, 10 * np.log10(out["mse"][name]), ls_, color=col, marker=MARKERS[name.split("-")[0]], ms=4, label=name)
@@ -222,6 +225,14 @@ def phase3(n_slots: int):
         print(row)
     print("CNN-sparse <= LS-dense (MSE) at:", out["cnn_sparse_le_ls_dense_mse_snrs"])
     print("CNN-sparse <= LS-dense (BER) at:", out["cnn_sparse_le_ls_dense_ber_snrs"])
+    for ref in ("LS-dense", "CNN-dense", "Transformer-dense", "LMMSE-dense"):
+        out[f"tf_sparse_le_{ref}_mse_snrs"] = [s for s, a, b in zip(snrs, out["mse"]["Transformer-sparse"], out["mse"][ref]) if a <= b]
+        out[f"tf_sparse_le_{ref}_ber_snrs"] = [s for s, a, b in zip(snrs, out["ber"]["Transformer-sparse"], out["ber"][ref]) if a <= b]
+        out[f"throughput_gain_pct_tf_sparse_vs_{ref}"] = [
+            100 * (a / b - 1) for a, b in zip(out["throughput"]["Transformer-sparse"], out["throughput"][ref])]
+        print(f"Transformer-sparse <= {ref}: MSE at {out[f'tf_sparse_le_{ref}_mse_snrs']}, BER at {out[f'tf_sparse_le_{ref}_ber_snrs']}")
+    with open("results/p3.json", "w") as f:
+        json.dump(out, f, indent=2)
     return out
 
 

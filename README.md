@@ -72,21 +72,31 @@ symbol 0 when taps exceed the CP.
 | LS-dense | 2.38 % | −9.6 dB | 4.02e-2 | 94 |
 | LMMSE-dense | 2.38 % | −16.2 dB | 1.51e-2 | 1044 |
 | CNN-dense | 2.38 % | −13.8 dB | 1.82e-2 | 831 |
+| Transformer-dense | 2.38 % | −16.0 dB | 1.53e-2 | 1023 |
 | LS-sparse | 1.19 % | −4.0 dB | 1.52e-1 | ≈0 |
 | LMMSE-sparse | 1.19 % | −11.9 dB | 2.24e-2 | 861 |
 | CNN-sparse | 1.19 % | −8.2 dB | 6.71e-2 | 7 |
+| **Transformer-sparse** | 1.19 % | **−11.8 dB** | **2.29e-2** | **822** |
 
 \* 15 dB is not on the 2 dB test grid, so 16 dB is shown.
 \** Effective throughput = `(1 − BLER_proxy) × data_REs × 2`, where `BLER_proxy = 1 − (1 − BER)^100`
 (an uncoded 100-bit block). Uncoded BER makes this proxy harsh; treat it as a relative ranking only.
 
-**Finding (negative):** CNN-sparse does **not** match LS-dense. It matches LS-dense MSE only at
-0–4 dB and LS-dense BER only at 0 dB, and its throughput is lower at every SNR from 4 dB up.
-Halving the pilots frees only 1.2 % of the REs, so the best possible throughput gain is about +1.2 %.
-LMMSE-sparse *does* beat LS-dense (−11.9 vs −9.6 dB at 10 dB), so the sparse pilots carry enough
-information; this CNN fails to use it. The likely cause is the receptive field: six 3×3 layers see
-13 subcarriers, about one pilot gap at 12-subcarrier spacing, whereas LMMSE combines all pilots.
-Dilated convolutions (planned for the neural receiver) are the natural fix.
+**Findings:**
+- **The CNN fails at sparse pilots.** CNN-sparse matches LS-dense MSE only at 0–4 dB and LS-dense BER only at 0 dB,
+  and its throughput is lower at every SNR from 4 dB up. Yet LMMSE-sparse beats LS-dense (−11.9 vs −9.6 dB at 10 dB),
+  so the sparse pilots carry enough information; the CNN fails to use it. The likely cause is the receptive
+  field: six 3×3 layers see 13 subcarriers, about one pilot gap at 12-subcarrier spacing.
+- **The Transformer succeeds at sparse pilots** (a follow-up run testing that receptive-field explanation).
+  With 50 % fewer pilots it beats LS-dense at **every SNR from 0 to 30 dB**, with 1.5–14.3 dB lower MSE
+  (2.1 dB at 10 dB) and 0.07–0.94× the BER (0.29× at 20 dB). It is within 0.1–0.3 dB of LMMSE-sparse up to 16 dB
+  (3.9 dB behind at 30 dB) without knowing the channel statistics, and beats the dense-pilot CNN from 24 dB up.
+  Attention covers all 72 subcarriers, so every pilot is reachable; this supports the receptive-field explanation.
+- **Halving the pilots does not raise throughput for the same estimator in this setup.** Transformer-sparse
+  loses 2.4–5.0 dB of MSE against Transformer-dense, and its proxy throughput is 6–20 % lower from 20 to 30 dB. Freeing pilots gives
+  at most +1.2 % more data REs here (24 → 12 pilots out of 1,008 REs), too little to offset the estimation loss.
+  The large "gains" over LS-dense (+244 % to +900 % from 8 dB up) come from a better estimator, not from the freed
+  REs, so they are not a fair pilot-reduction number.
 
 ![p3](plots/p3_pilot_reduction.png)
 
@@ -278,7 +288,9 @@ Share of the gap between the pretrained CNN and genie LMMSE closed by fine-tunin
    at 30 dB), though it is still 4.2 dB behind genie LMMSE there.
 5. **Deployment:** INT8 is close to lossless for the CNNs (1.4–1.6× faster). Static INT8 breaks the Transformer.
    On one CPU core, only LS and LMMSE fit a 1 ms slot.
-6. Pilot reduction with this CNN failed. The overhead saving (1.2 % of REs) is small in this numerology anyway.
+6. **Pilot reduction:** with 50 % fewer pilots, the Transformer beats full-pilot LS at every SNR (2.1 dB lower MSE
+   at 10 dB) and is near LMMSE-sparse; the CNN fails. Throughput does not rise against the same estimator with
+   dense pilots, because the freed overhead (1.2 % of REs) is too small in this numerology.
 
 ## Limitations
 Block fading (no Doppler), SISO, uncoded BER with a crude BLER proxy (no LDPC), integer-sample tap delays,
@@ -294,6 +306,7 @@ python train.py --model cnn --pilots dense --epochs 30
 python train.py --model cnn --pilots sparse --epochs 30
 python train.py --model neuralrx --pilots dense --epochs 30
 python train.py --model transformer --pilots dense --epochs 30
+python train.py --model transformer --pilots sparse --epochs 30
 python evaluate.py --phase 2 && python evaluate.py --phase 3 && python evaluate.py --phase 4
 python evaluate.py --phase 5 && python evaluate.py --phase 6
 python -m analysis.saliency                           # phase 7
@@ -318,6 +331,6 @@ tests/test_ofdm.py   sanity tests (CP/ISI, Gray mapping, BER = 0, LMMSE < LS)
 ```
 
 ## Future work
-Transformer with sparse pilots (its global receptive field targets the CNN's Phase 3 failure), SNR-adaptive
+Pilot reduction in a higher-overhead numerology (DMRS-heavy or MIMO, where freed REs matter), SNR-adaptive
 fine-tuning (smaller learning rate, frozen BatchNorm), Sionna CDL/TDL channels with LDPC BLER, MIMO, Doppler, and
 CsiNet-style CSI feedback.

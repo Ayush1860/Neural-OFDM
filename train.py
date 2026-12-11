@@ -43,8 +43,13 @@ def ckpt_path(model: str, pilots: str) -> str:
     return f"checkpoints/{model}_{pilots}.pt"
 
 
+def build(model: str, pilots: str):
+    """The Transformer's pilot-flag feature depends on the pilot pattern; the CNNs do not need it."""
+    return MODELS[model](pilot_spacing=spacing(pilots)) if model == "transformer" else MODELS[model]()
+
+
 def load_model(model: str, pilots: str, path: str = None):
-    net = MODELS[model]()   # QPSK default (bits_per_sym=2 for the neural receiver)
+    net = build(model, pilots)   # QPSK default (bits_per_sym=2 for the neural receiver)
     net.load_state_dict(torch.load(path or ckpt_path(model, pilots), map_location="cpu"))
     return net.to(DEVICE).eval()
 
@@ -71,7 +76,7 @@ def train(model: str, pilots: str, epochs: int, profile: str = "train", n_train:
     val = DataLoader(make_estimation_set(link, tc.n_val, CFG.sys.snr_train_db, seed=10_000),
                      batch_size=512)
 
-    net = MODELS[model]().to(DEVICE)
+    net = build(model, pilots).to(DEVICE)
     if init:
         net.load_state_dict(torch.load(init, map_location=DEVICE))
     opt = torch.optim.Adam(net.parameters(), lr=lr or tc.lr)
